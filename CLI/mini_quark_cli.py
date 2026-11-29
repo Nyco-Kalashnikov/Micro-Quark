@@ -330,6 +330,7 @@ BASE_TOOLS = [
 
 
 EXTRA_TOOLS = {}   # nome -> (schema, função(args) -> str); módulos externos se registram aqui
+TOOL_OUTPUT = None  # callback opcional para registrar os resultados das ferramentas
 
 
 def register_tool(schema, fn):
@@ -802,6 +803,7 @@ def chat_turn(user_text):
             rounds += 1
             messages.append(msg)
             for tc in msg["tool_calls"]:
+                args = {}
                 try:
                     args = json.loads(tc["function"]["arguments"] or "{}")
                     result = execute_tool(tc["function"]["name"], args)
@@ -809,6 +811,8 @@ def chat_turn(user_text):
                     result = "Erro: os argumentos da chamada não são um JSON válido."
                 except Exception as e:
                     result = f"Erro ao executar a ferramenta: {e}"
+                if TOOL_OUTPUT:
+                    TOOL_OUTPUT(tc["function"]["name"], args, str(result))
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(result)})
             messages[0]["content"] = system_prompt()
             msg = call_api(messages)

@@ -15,7 +15,11 @@ import base64
 import contextlib
 import json
 import os
+import queue
 import secrets
+import socket
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -59,6 +63,96 @@ PENDING = {}                     # confirmações de ferramentas aguardando o us
 SAFE = {"lembrar", "consultar_teia", "pesquisar_web", "ler_url"}   # permitidas no modo "Chat" (MCP/terminal só no Work)
 ALL_TOOLS = mq.all_tools
 mq.USE_COLOR = False
+
+
+class ToolOutputTerminal:
+    """Encaminha resultados para uma janela de console independente."""
+    def __init__(self):
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.events = queue.Queue(maxsize=256)
+        self.stopped = threading.Event()
+        self.connection = None
+
+    def start(self):
+        threading.Thread(target=self._accept, daemon=True).start()
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--tool-output-terminal", str(self.port)],
+            cwd=HERE, creationflags=flags, close_fds=True)
+
+    def _accept(self):
+        try:
+            conn, _ = self.listener.accept()
+        except OSError:
+            return
+        if self.stopped.is_set():
+            conn.close()
+            return
+        self.connection = conn
+        threading.Thread(target=self._send, daemon=True).start()
+
+    def _send(self):
+        conn = self.connection
+        while not self.stopped.is_set():
+            try:
+                event = self.events.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                conn.sendall((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+            except OSError:
+                self.stopped.set()
+                break
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def log(self, name, args, result):
+        if self.stopped.is_set():
+            return
+        try:
+            self.events.put_nowait({"name": name, "args": args, "result": result})
+        except queue.Full:
+            pass
+
+    def close(self):
+        self.stopped.set()
+        for sock in (self.connection, self.listener):
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+
+def tool_output_terminal(port):
+    """Processo executado na janela de console; sua saída não controla o servidor web."""
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except AttributeError:
+        pass
+    print("Terminal de saídas das ferramentas do mini-quark.")
+    print("Fechar esta janela não interrompe o sistema nem a execução das ferramentas.\n")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            conn.settimeout(None)
+            with conn.makefile("r", encoding="utf-8") as stream:
+                for line in stream:
+                    event = json.loads(line)
+                    print("=" * 78)
+                    print(f"Ferramenta: {event['name']}")
+                    print("Argumentos:")
+                    print(json.dumps(event["args"], ensure_ascii=False, indent=2))
+                    print("\nSaída:")
+                    print(event["result"])
+                    print(flush=True)
+    except (OSError, ValueError) as e:
+        print(f"Terminal de saída desconectado: {e}")
 
 
 
@@ -365,13 +459,27 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("-y", "--yes", action="store_true")
     ap.add_argument("--no-open", action="store_true")
+    ap.add_argument("--tool-output-terminal", type=int)
     a = ap.parse_args()
+    if a.tool_output_terminal is not None:
+        tool_output_terminal(a.tool_output_terminal)
+        return
     mq.load_state()
     if qa:
         qa.autostart()
     mq.AUTO = a.yes
-    url = f"http://127.0.0.1:{a.port}"
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)
+    terminal = None
+    if os.name == "nt":
+        try:
+            terminal = ToolOutputTerminal()
+            terminal.start()
+            mq.TOOL_OUTPUT = terminal.log
+        except OSError as e:
+            if terminal:
+                terminal.close()
+            print(f"[aviso] Não foi possível abrir o terminal de saídas das ferramentas: {e}")
+    url = f"http://127.0.0.1:{a.port}"
     print(f"mini-quark web em {url}  (Ctrl+C para sair)")
     print(f"  ferramentas web/MCP V0.2: {'ativas' if qt else 'INATIVAS'}")
     if not a.no_open:
@@ -380,6 +488,9 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if terminal:
+            terminal.close()
 
 
 if __name__ == "__main__":

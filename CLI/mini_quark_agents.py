@@ -37,8 +37,16 @@ AGENTS_FILE = os.path.join(mq.HOME, "agents.json")
 MODULES_DIR = os.path.join(mq.HOME, "modules")
 LOCK = threading.RLock()
 MAX_HIST, MAX_ROUNDS = 40, 6
+USER_DAILY_TOKEN_LIMIT = 20_000
+USER_MINUTE_TOKEN_LIMIT = 3_000
+GLOBAL_DAILY_TOKEN_LIMIT = 50_000
+USAGE_DAY_SECONDS = 24 * 60 * 60
+USAGE_MINUTE_SECONDS = 60
+USAGE_WARNING_RATIO = 0.8
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,38}$")
-DB = {"agents": {}, "pos": {}, "modules": {}}
+DB = {"agents": {}, "pos": {}, "modules": {}, "usage": [], "usage_warnings": {}}
+USAGE_LOCK = threading.RLock()
+USAGE_RESERVATIONS = []
 INST = {}
 S_ = {"type": "string"}
 
@@ -61,6 +69,10 @@ def db_load():
         pass
     except Exception as e:
         print(f"[agentes] agents.json ilegível ({e}); começando vazio.")
+    if not isinstance(DB.get("usage"), list):
+        DB["usage"] = []
+    if not isinstance(DB.get("usage_warnings"), dict):
+        DB["usage_warnings"] = {}
 
 
 def db_save():
@@ -74,6 +86,175 @@ def db_save():
         except OSError:
             pass
         os.replace(tmp, AGENTS_FILE)
+
+
+class UsageLimitExceeded(RuntimeError):
+    def __init__(self, message, warnings=None, available_tokens=0):
+        super().__init__(message)
+        self.warnings = warnings or []
+        self.available_tokens = available_tokens
+
+
+def _estimate_tokens(value):
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return max(1, (len(raw) + 3) // 4)
+
+
+def _compact_messages(messages):
+    latest_user = next((i for i in range(len(messages) - 1, 0, -1)
+                        if messages[i].get("role") == "user"), None)
+    if latest_user is None or latest_user == 1:
+        return None
+    return messages[:1] + messages[latest_user:]
+
+
+def _active_usage(now):
+    rows = DB.setdefault("usage", [])
+    active = []
+    for row in rows:
+        try:
+            timestamp = float(row["time"])
+            tokens = int(row["tokens"])
+            if now - USAGE_DAY_SECONDS < timestamp <= now and tokens > 0:
+                active.append(row)
+        except (KeyError, TypeError, ValueError):
+            continue
+    DB["usage"] = active
+    return active
+
+
+def _usage_totals(user_id, now, include_reservations=False):
+    totals = {"user_day": 0, "user_minute": 0, "global_day": 0}
+    for row in _active_usage(now):
+        timestamp, tokens = float(row["time"]), int(row["tokens"])
+        totals["global_day"] += tokens
+        if row.get("user") == user_id:
+            totals["user_day"] += tokens
+            if timestamp > now - USAGE_MINUTE_SECONDS:
+                totals["user_minute"] += tokens
+    if include_reservations:
+        for row in USAGE_RESERVATIONS:
+            timestamp, tokens = row["time"], row["tokens"]
+            if timestamp <= now and now - timestamp < USAGE_DAY_SECONDS:
+                totals["global_day"] += tokens
+                if row["user"] == user_id:
+                    totals["user_day"] += tokens
+                    if timestamp > now - USAGE_MINUTE_SECONDS:
+                        totals["user_minute"] += tokens
+    return totals
+
+
+def reserve_usage(user_id, prompt_tokens):
+    if not user_id:
+        return None, 1024
+    user_id = str(user_id)
+    now = time.time()
+    limits = [
+        ("diário por usuário", USER_DAILY_TOKEN_LIMIT, "user_day"),
+        ("por minuto", USER_MINUTE_TOKEN_LIMIT, "user_minute"),
+        ("diário global", GLOBAL_DAILY_TOKEN_LIMIT, "global_day"),
+    ]
+    with USAGE_LOCK:
+        totals = _usage_totals(user_id, now, include_reservations=True)
+        remaining = min(limit - totals[key] for _, limit, key in limits)
+        output_tokens = min(1024, remaining - prompt_tokens)
+        if output_tokens < 1:
+            constrained = next((label for label, limit, key in limits
+                                if limit - totals[key] <= prompt_tokens), "de uso")
+            raise UsageLimitExceeded(
+                f"Limite {constrained} atingido ou insuficiente para esta solicitação. "
+                "Use `/limite` para consultar o consumo.", available_tokens=max(0, remaining))
+        reservation = {"user": str(user_id), "time": now, "tokens": prompt_tokens + output_tokens}
+        USAGE_RESERVATIONS.append(reservation)
+        return reservation, output_tokens
+
+
+def release_usage(reservation):
+    if reservation is None:
+        return
+    with USAGE_LOCK:
+        for index, active in enumerate(USAGE_RESERVATIONS):
+            if active is reservation:
+                del USAGE_RESERVATIONS[index]
+                break
+
+
+def record_usage(reservation, user_id, tokens, estimated=False):
+    user_id = str(user_id)
+    now = time.time()
+    alerts = []
+    with USAGE_LOCK:
+        release_usage(reservation)
+        DB.setdefault("usage", []).append({
+            "time": now, "user": str(user_id), "tokens": max(1, int(tokens)),
+            "estimated": bool(estimated)})
+        totals = _usage_totals(user_id, now)
+        warnings = DB.setdefault("usage_warnings", {})
+        checks = [
+            (f"user_day:{user_id}", "limite diário pessoal", totals["user_day"],
+             USER_DAILY_TOKEN_LIMIT, USAGE_DAY_SECONDS),
+            (f"user_minute:{user_id}", "limite por minuto", totals["user_minute"],
+             USER_MINUTE_TOKEN_LIMIT, USAGE_MINUTE_SECONDS),
+            ("global_day", "limite diário global do bot", totals["global_day"],
+             GLOBAL_DAILY_TOKEN_LIMIT, USAGE_DAY_SECONDS),
+        ]
+        for key, label, used, limit, cooldown in checks:
+            try:
+                last_warning = float(warnings.get(key, 0))
+            except (TypeError, ValueError):
+                last_warning = 0
+            if limit > 0 and used >= limit * USAGE_WARNING_RATIO and now - last_warning >= cooldown:
+                warnings[key] = now
+                alerts.append(f"⚠️ 80% do {label}: {used:,} de {limit:,} tokens.".replace(",", "."))
+        db_save()
+    return alerts
+
+
+def usage_status(user_id):
+    now = time.time()
+    with USAGE_LOCK:
+        rows = _active_usage(now)
+        mine = [row for row in rows if row.get("user") == str(user_id)]
+        minute = [row for row in mine if float(row["time"]) > now - USAGE_MINUTE_SECONDS]
+        def reset_in(events, window):
+            if not events:
+                return 0
+            return max(0, int(min(float(row["time"]) for row in events) + window - now))
+        return {
+            "user_day": sum(int(row["tokens"]) for row in mine),
+            "user_minute": sum(int(row["tokens"]) for row in minute),
+            "global_day": sum(int(row["tokens"]) for row in rows),
+            "user_day_reset": reset_in(mine, USAGE_DAY_SECONDS),
+            "user_minute_reset": reset_in(minute, USAGE_MINUTE_SECONDS),
+            "global_day_reset": reset_in(rows, USAGE_DAY_SECONDS),
+            "estimated": any(row.get("estimated") for row in rows),
+        }
+
+
+def format_usage(user_id):
+    status = usage_status(user_id)
+    def line(label, used, limit, reset):
+        filled = min(12, (used * 12 + limit - 1) // limit) if limit else 12
+        bar = "█" * filled + "░" * (12 - filled)
+        percent = used * 100 / limit if limit else 0
+        if reset:
+            if reset < 60:
+                reset_text = " · próxima liberação em menos de 1 min"
+            else:
+                hours, minutes = divmod(reset // 60, 60)
+                reset_text = f" · próxima liberação em {hours}h {minutes}min"
+        else:
+            reset_text = ""
+        return f"{label}: `{bar}` {used:,}/{limit:,} ({percent:.1f}%) tokens{reset_text}".replace(",", ".")
+    lines = [
+        "**Uso de tokens**",
+        line("Você · últimas 24h", status["user_day"], USER_DAILY_TOKEN_LIMIT, status["user_day_reset"]),
+        line("Você · último minuto", status["user_minute"], USER_MINUTE_TOKEN_LIMIT, status["user_minute_reset"]),
+        line("Bot · últimas 24h", status["global_day"], GLOBAL_DAILY_TOKEN_LIMIT, status["global_day_reset"]),
+    ]
+    if status["estimated"]:
+        lines.append("_Alguns valores são estimativas porque o provedor não informou o uso exato._")
+    return "\n".join(lines)
 
 
 # ═════════════════════════════ módulos de ferramenta ═════════════════════════════
@@ -199,7 +380,28 @@ def run_tool(a, name, args):
 
 
 # ═════════════════════════════ chamada ao modelo (por agente, sem estado global) ═════════════════════════════
-def agent_api(a, messages, tools):
+def _actual_token_usage(response, message, prompt_estimate):
+    usage = response.get("usage")
+    if isinstance(usage, dict):
+        try:
+            total = int(usage.get("total_tokens"))
+            if total > 0:
+                return total, False
+        except (TypeError, ValueError):
+            pass
+        for input_key, output_key in (("prompt_tokens", "completion_tokens"),
+                                      ("input_tokens", "output_tokens"),
+                                      ("prompt_token_count", "candidates_token_count")):
+            try:
+                prompt, completion = int(usage[input_key]), int(usage[output_key])
+                if prompt >= 0 and completion >= 0 and prompt + completion > 0:
+                    return prompt + completion, False
+            except (KeyError, TypeError, ValueError):
+                continue
+    return prompt_estimate + _estimate_tokens(message), True
+
+
+def agent_api(a, messages, tools, user_id=None):
     p = a["provider"] if a["provider"] in mq.PROVIDERS else "openrouter"
     pv = mq.PROVIDERS[p]
     base = ((mq.cfg("baseUrl") if p == "custom" else pv["url"]) or "").strip().rstrip("/")
@@ -208,49 +410,96 @@ def agent_api(a, messages, tools):
     body = {"model": model, "messages": messages, "temperature": 0.7, "max_tokens": 1024}
     if tools:
         body.update(tools=tools, tool_choice="auto")
-    if p == "openai" and re.match(r"(o\d|gpt-5)", model):
-        body["max_completion_tokens"] = body.pop("max_tokens")
-        body.pop("temperature")
-    key = mq.api_key(p)
-    headers = {"Content-Type": "application/json", "User-Agent": "mini-quark-agents"}
-    if not (pv.get("anon") and key == pv.get("nokey")):
-        headers["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(url, json.dumps(body).encode(), headers, method="POST")
+    request_messages, request_tools = messages, tools
+    prompt_estimate = _estimate_tokens({"messages": messages, "tools": tools})
+    history_compacted = tools_omitted = False
+    reservation = None
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            j = json.load(r)
-    except urllib.error.HTTPError as e:
-        msg = ""
         try:
-            msg = json.loads(e.read().decode("utf-8", "replace")).get("error", {}).get("message", "")
-        except Exception:
-            pass
-        raise RuntimeError(f"API {pv['nome']} ({e.code}) {msg}".strip())
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"sem conexão com {pv['nome']}: {e.reason}")
-    if not isinstance(j, dict):
-        raise RuntimeError(f"Resposta inválida da API {pv['nome']}: esperado um objeto JSON.")
-    if j.get("error"):
-        error = j["error"]
-        detail = error.get("message") if isinstance(error, dict) else str(error)
-        raise RuntimeError(f"API {pv['nome']}: {str(detail or 'erro sem detalhes')[:1000]}")
-    choices = j.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        detail = j.get("message") or j.get("detail")
-        fields = ", ".join(sorted(j.keys())) or "(nenhum)"
-        reason = str(detail)[:500] if detail else f"campos recebidos: {fields}"
-        raise RuntimeError(
-            f"Resposta inesperada da API {pv['nome']} para o modelo {model!r}: "
-            f"'choices' ausente ou inválido; {reason}")
-    message = choices[0].get("message")
-    if not isinstance(message, dict):
-        raise RuntimeError(f"Resposta inválida da API {pv['nome']}: 'choices[0].message' ausente.")
-    resolved_model = j.get("model")
-    print(
-        f"[API] Requested: {model} | "
-        f"Resolved: {resolved_model or 'not reported'}",
-        flush=True)
-    return message, resolved_model
+            reservation, output_limit = reserve_usage(user_id, prompt_estimate)
+        except UsageLimitExceeded as first_error:
+            if first_error.available_tokens < 1:
+                raise
+            compacted = _compact_messages(messages)
+            if compacted is not None:
+                request_messages = compacted
+                history_compacted = True
+            prompt_estimate = _estimate_tokens({"messages": request_messages, "tools": request_tools})
+            try:
+                reservation, output_limit = reserve_usage(user_id, prompt_estimate)
+            except UsageLimitExceeded as second_error:
+                if second_error.available_tokens < 1 or not request_tools:
+                    raise
+                request_tools = []
+                tools_omitted = True
+                prompt_estimate = _estimate_tokens({"messages": request_messages, "tools": request_tools})
+                reservation, output_limit = reserve_usage(user_id, prompt_estimate)
+        body["messages"] = request_messages
+        if request_tools:
+            body["tools"] = request_tools
+            body["tool_choice"] = "auto"
+        else:
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+        if reservation:
+            body["max_tokens"] = output_limit
+        if p == "openai" and re.match(r"(o\d|gpt-5)", model):
+            body["max_completion_tokens"] = body.pop("max_tokens")
+            body.pop("temperature")
+        key = mq.api_key(p)
+        headers = {"Content-Type": "application/json", "User-Agent": "mini-quark-agents"}
+        if not (pv.get("anon") and key == pv.get("nokey")):
+            headers["Authorization"] = "Bearer " + key
+        req = urllib.request.Request(url, json.dumps(body).encode(), headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                j = json.load(r)
+        except urllib.error.HTTPError as e:
+            msg = ""
+            try:
+                msg = json.loads(e.read().decode("utf-8", "replace")).get("error", {}).get("message", "")
+            except Exception:
+                pass
+            raise RuntimeError(f"API {pv['nome']} ({e.code}) {msg}".strip())
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"sem conexão com {pv['nome']}: {e.reason}")
+        if not isinstance(j, dict):
+            raise RuntimeError(f"Resposta inválida da API {pv['nome']}: esperado um objeto JSON.")
+        if j.get("error"):
+            error = j["error"]
+            detail = error.get("message") if isinstance(error, dict) else str(error)
+            raise RuntimeError(f"API {pv['nome']}: {str(detail or 'erro sem detalhes')[:1000]}")
+        choices = j.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            detail = j.get("message") or j.get("detail")
+            fields = ", ".join(sorted(j.keys())) or "(nenhum)"
+            reason = str(detail)[:500] if detail else f"campos recebidos: {fields}"
+            raise RuntimeError(
+                f"Resposta inesperada da API {pv['nome']} para o modelo {model!r}: "
+                f"'choices' ausente ou inválido; {reason}")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError(f"Resposta inválida da API {pv['nome']}: 'choices[0].message' ausente.")
+        resolved_model = j.get("model")
+        alerts = []
+        quota_limited = bool(reservation and output_limit < 1024)
+        if history_compacted:
+            alerts.append("⚠️ O histórico anterior foi reduzido para caber no orçamento de tokens.")
+        if tools_omitted:
+            alerts.append("⚠️ As ferramentas foram desativadas nesta resposta para caber no orçamento.")
+        if reservation:
+            token_count, estimated = _actual_token_usage(j, message, prompt_estimate)
+            alerts.extend(record_usage(reservation, user_id, token_count, estimated))
+            reservation = None
+        if quota_limited and choices[0].get("finish_reason") in ("length", "max_tokens"):
+            alerts.append("⚠️ Resposta parcial: o limite de tokens foi atingido. Consulte `/limite` para ver quando libera.")
+        print(
+            f"[API] Requested: {model} | "
+            f"Resolved: {resolved_model or 'not reported'}",
+            flush=True)
+        return message, resolved_model, alerts
+    finally:
+        release_usage(reservation)
 
 
 def sys_prompt(a):
@@ -262,29 +511,43 @@ def sys_prompt(a):
     return out
 
 
-def chat(a, skey, text, on_model=None):
+def chat(a, skey, text, on_model=None, user_id=None):
     with LOCK:
         hist = a["sessions"].setdefault(skey, [])
-        hist.append({"role": "user", "content": text})
+        user_entry = {"role": "user", "content": text}
+        hist.append(user_entry)
         msgs = [{"role": "system", "content": sys_prompt(a)}] + hist[-MAX_HIST:]
-    tools, reply = agent_tools(a), ""
-    for _ in range(MAX_ROUNDS):
-        m, resolved_model = agent_api(a, msgs, tools)
-        if on_model:
-            on_model(resolved_model)
-        calls = m.get("tool_calls")
-        if not calls:
-            reply = m.get("content") or ""
-            break
-        msgs.append({"role": "assistant", "content": m.get("content"), "tool_calls": calls})
-        for tc in calls:
-            try:
-                args = json.loads(tc["function"].get("arguments") or "{}")
-                res = run_tool(a, tc["function"]["name"], args if isinstance(args, dict) else {})
-            except Exception as e:
-                res = f"Erro ao executar a ferramenta: {e}"
-            msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": str(res)[:8000]})
+    tools, reply, alerts = agent_tools(a), "", []
+    try:
+        for _ in range(MAX_ROUNDS):
+            m, resolved_model, new_alerts = agent_api(a, msgs, tools, user_id)
+            alerts.extend(new_alerts)
+            if on_model:
+                on_model(resolved_model)
+            calls = m.get("tool_calls")
+            if not calls:
+                reply = m.get("content") or ""
+                break
+            msgs.append({"role": "assistant", "content": m.get("content"), "tool_calls": calls})
+            for tc in calls:
+                try:
+                    args = json.loads(tc["function"].get("arguments") or "{}")
+                    res = run_tool(a, tc["function"]["name"], args if isinstance(args, dict) else {})
+                except Exception as e:
+                    res = f"Erro ao executar a ferramenta: {e}"
+                msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": str(res)[:8000]})
+    except UsageLimitExceeded as e:
+        with LOCK:
+            for index in range(len(hist) - 1, -1, -1):
+                if hist[index] is user_entry:
+                    del hist[index]
+                    break
+        db_save()
+        e.warnings = alerts
+        raise
     reply = reply.strip() or "(sem resposta)"
+    if alerts:
+        reply += "\n\n" + "\n".join(alerts)
     with LOCK:
         hist.append({"role": "assistant", "content": reply})
         del hist[:-MAX_HIST]
@@ -368,13 +631,17 @@ class WS:
 
 def discord_rest(token, method, path, body=None):
     for _ in range(3):
+        headers = {"Content-Type": "application/json",
+                   "User-Agent": "DiscordBot (https://github.com/mini-quark, 1.0)"}
+        if token:
+            headers["Authorization"] = "Bot " + token
         req = urllib.request.Request("https://discord.com/api/v10" + path, method=method,
                                      data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Authorization": "Bot " + token, "Content-Type": "application/json",
-                                              "User-Agent": "DiscordBot (https://github.com/mini-quark, 1.0)"})
+                                     headers=headers)
         try:
-            urllib.request.urlopen(req, timeout=20).read()
-            return
+            with urllib.request.urlopen(req, timeout=20) as response:
+                raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw else None
         except urllib.error.HTTPError as e:
             if e.code != 429:
                 raise
@@ -455,12 +722,12 @@ class Instance:
         self._log("encerrado")
 
     # ---- conversa (usada pelo painel e pelo Discord) ----
-    def ask(self, skey, text):
+    def ask(self, skey, text, user_id=None):
         with self._slock(skey):
             self._bump("n_think", 1)
             try:
                 self._set_resolved_model(None)
-                return chat(self.a, skey, text, self._set_resolved_model)
+                return chat(self.a, skey, text, self._set_resolved_model, user_id)
             finally:
                 self._bump("n_think", -1)
 
@@ -538,8 +805,28 @@ class Instance:
         if t == "READY":
             self.me, self.ready, self.err = d["user"], True, ""
             self._log(f"online como {self.me['username']}")
+            threading.Thread(target=self._register_limit_command, daemon=True).start()
         elif t == "MESSAGE_CREATE":
             self._on_message(d)
+        elif t == "INTERACTION_CREATE":
+            self._on_interaction(d)
+
+    def _register_limit_command(self):
+        application_id = (self.me or {}).get("id")
+        if not application_id:
+            return
+        path = f"/applications/{application_id}/commands"
+        try:
+            commands = discord_rest(self.a["token"], "GET", path)
+            if not isinstance(commands, list):
+                raise RuntimeError("resposta inválida ao listar comandos")
+            if not any(c.get("name") == "limite" and c.get("type", 1) == 1 for c in commands):
+                discord_rest(self.a["token"], "POST", path,
+                             {"name": "limite", "description": "Mostra seu consumo dos limites de tokens.",
+                              "type": 1})
+                self._log("comando /limite registrado")
+        except Exception as e:
+            self._log(f"não foi possível registrar /limite: {type(e).__name__}")
 
     def _on_message(self, d):
         if not self.me or (d.get("author") or {}).get("bot"):
@@ -553,9 +840,84 @@ class Instance:
             return
         who = d["author"].get("global_name") or d["author"]["username"]
         skey = f"dm:{d['author']['id']}" if dm else f"ch:{d['channel_id']}"
-        threading.Thread(target=self._reply, args=(d["channel_id"], skey, text if dm else f"{who}: {text}"), daemon=True).start()
+        threading.Thread(target=self._reply,
+                         args=(d["channel_id"], skey, text if dm else f"{who}: {text}", d["author"]["id"]),
+                         daemon=True).start()
 
-    def _reply(self, ch_id, skey, text):
+    def _on_interaction(self, d):
+        if d.get("type") != 2:
+            return
+        data = d.get("data") or {}
+        name = str(data.get("name") or "").strip()
+        user = (d.get("member") or {}).get("user") or d.get("user") or {}
+        channel_id = d.get("channel_id")
+        application_id = d.get("application_id") or (self.me or {}).get("id")
+        interaction_id = d.get("id")
+        token = d.get("token")
+        user_id = user.get("id")
+        if not name or not channel_id or not application_id or not interaction_id or not token or not user_id:
+            self._log("interação Discord ignorada: dados obrigatórios ausentes")
+            return
+
+        options = []
+
+        def collect_options(items):
+            for option in items or []:
+                if "value" in option:
+                    options.append(f"{option.get('name', 'opção')}: {option['value']}")
+                collect_options(option.get("options"))
+
+        collect_options(data.get("options"))
+        who = user.get("global_name") or user.get("username") or "Usuário"
+        dm = "guild_id" not in d
+        skey = f"dm:{user.get('id', '')}" if dm else f"ch:{channel_id}"
+        text = f"/{name}" + (f" {'; '.join(options)}" if options else "")
+        if not dm:
+            text = f"{who}: {text}"
+        threading.Thread(
+            target=self._reply_interaction,
+            args=(interaction_id, application_id, token, skey, text, name, str(user_id)),
+            daemon=True).start()
+
+    def _reply_interaction(self, interaction_id, application_id, token, skey, text, command, user_id):
+        try:
+            deferred = {"type": 5}
+            if command == "limite":
+                deferred["data"] = {"flags": 64}
+            discord_rest(None, "POST", f"/interactions/{interaction_id}/{token}/callback", deferred)
+        except Exception as e:
+            self._log(f"falha ao confirmar interação Discord: {type(e).__name__}")
+            return
+        self._bump("n_resp", 1)
+        try:
+            try:
+                if command == "ping":
+                    out = "Pong!"
+                elif command == "limite":
+                    out = format_usage(user_id)
+                else:
+                    out = self.ask(skey, text, user_id)
+            except UsageLimitExceeded as e:
+                out = str(e)
+                if e.warnings:
+                    out += "\n\n" + "\n".join(e.warnings)
+                self._log(out)
+            except Exception as e:
+                out = f"⚠ erro: {e}"[:1900]
+                self._log(out)
+            parts = chunks(out)
+            webhook = f"/webhooks/{application_id}/{token}"
+            discord_rest(None, "PATCH", webhook + "/messages/@original",
+                         {"content": parts[0], "allowed_mentions": {"parse": []}})
+            for part in parts[1:]:
+                discord_rest(None, "POST", webhook,
+                             {"content": part, "allowed_mentions": {"parse": []}})
+        except Exception as e:
+            self._log(f"falha ao enviar resposta de interação: {type(e).__name__}")
+        finally:
+            self._bump("n_resp", -1)
+
+    def _reply(self, ch_id, skey, text, user_id):
         tok, typing = self.a["token"], threading.Event()
 
         def keep_typing():
@@ -567,7 +929,12 @@ class Instance:
                 typing.wait(8)
         threading.Thread(target=keep_typing, daemon=True).start()
         try:
-            out = self.ask(skey, text)
+            out = self.ask(skey, text, user_id)
+        except UsageLimitExceeded as e:
+            out = str(e)
+            if e.warnings:
+                out += "\n\n" + "\n".join(e.warnings)
+            self._log(out)
         except Exception as e:
             out = f"⚠ erro: {e}"[:300]
             self._log(out)
