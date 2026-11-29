@@ -30,6 +30,13 @@ try:   # ferramenta de navegador (opcional): precisa de mini_quark_browser.py ao
 except Exception:
     qb = None
 
+try:
+    import mini_quark_agents as qa
+    print("agents modules works")
+except Exception as _e:
+    qa = None
+    print(f"[aviso] mini_quark_agents.py não carregou ({type(_e).__name__}: {_e})")
+
 try:   # pesquisa na web + cliente MCP (Roblox Studio): precisa de mini_quark_tools.py ao lado
     import mini_quark_tools as qt
 except Exception as _e:   # não esconde o motivo: sem isso as ferramentas novas somem sem aviso
@@ -52,6 +59,10 @@ PENDING = {}                     # confirmações de ferramentas aguardando o us
 SAFE = {"lembrar", "consultar_teia", "pesquisar_web", "ler_url"}   # permitidas no modo "Chat" (MCP/terminal só no Work)
 ALL_TOOLS = mq.all_tools
 mq.USE_COLOR = False
+
+
+
+
 
 
 def valid_traces(ch):
@@ -99,7 +110,7 @@ class H(BaseHTTPRequestHandler):
 
     def _allowed(self):
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
-        return host in ("127.0.0.1", "localhost") and (self.path == "/" or self.headers.get("X-Token") == TOKEN)
+        return host in ("127.0.0.1", "localhost") and (self.path in ("/", "/panel") or self.headers.get("X-Token") == TOKEN)
 
     def do_GET(self):
         if not self._allowed():
@@ -127,6 +138,16 @@ class H(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             self._json({"b": (ch or {}).get("browser") or {}, "img": img})
+        elif self.path == "/panel" and qa:
+            with open(os.path.join(HERE, "mini_quark_panel.html"), encoding="utf-8") as f:
+                b = f.read().replace("__TOKEN__", TOKEN).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif self.path == "/api/panel" and qa:
+            self._json(qa.snapshot())
         else:
             self._json({"error": "not found"}, 404)
 
@@ -135,6 +156,9 @@ class H(BaseHTTPRequestHandler):
             return self._json({"error": "forbidden"}, 403)
         d = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         route, S = self.path[5:], mq.S
+        if qa and route.startswith(("agents/", "modules/")):
+            obj, code = qa.handle(route, d)
+            return self._json(obj, code)
         if route == "send":
             return self.send(d)
         if route == "chat/new":
@@ -343,6 +367,8 @@ def main():
     ap.add_argument("--no-open", action="store_true")
     a = ap.parse_args()
     mq.load_state()
+    if qa:
+        qa.autostart()
     mq.AUTO = a.yes
     url = f"http://127.0.0.1:{a.port}"
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)

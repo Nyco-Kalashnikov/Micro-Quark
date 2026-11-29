@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quark — Painel</title>
+<style>
+:root{--bg:#1c1c1c;--bar:#171717;--line:#343434;--txt:#ececec;--mut:#8e8e8e;--acc:#0a84d6;--grid:#262626;color-scheme:dark}
+@media(prefers-color-scheme:light){:root{--bg:#f1eee7;--bar:#fff;--line:#e0dcd2;--txt:#1b1b1b;--mut:#777;--grid:#e6e2d8;color-scheme:light}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--txt);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px;background:var(--bar);border-bottom:1px solid var(--line)}
+header b{font-weight:600;margin-right:6px}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border:1px solid var(--line);border-radius:999px;font-size:13px}
+.sp{flex:1}
+.add{border:1px solid var(--line);background:none;border-radius:999px;padding:4px 14px}
+.add:hover{background:var(--grid)}
+#err{color:#e5736b;font-size:13px}
+#board{position:relative;flex:1;overflow:auto;background-image:radial-gradient(var(--grid) 1px,transparent 1px);background-size:22px 22px}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;background:#999}
+.s-active{background:#2fb344}.s-thinking{background:#f0a500;animation:pulse 1s infinite}.s-responding{background:#0a84d6;animation:pulse 1s infinite}.s-offline{background:#999}
+@keyframes pulse{50%{opacity:.35}}
+@media(prefers-reduced-motion:reduce){.dot{animation:none!important}.note{transition:none!important}}
+.note{position:absolute;width:250px;border-radius:3px;color:#222;box-shadow:0 6px 14px #0006;transition:box-shadow .15s}
+.note.open{width:340px}
+.note.drag{box-shadow:0 14px 28px #0009}
+.k-agent{background:#fff3a3}.k-discord{background:#bfd4ff}.k-module{background:#c9efc4}
+.hd{display:flex;align-items:center;gap:8px;padding:9px 10px;cursor:grab;touch-action:none;user-select:none}
+.hd .t{flex:1;min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hd .st{font-size:12px;opacity:.75}
+.hd button{border:0;background:#0001;border-radius:6px;width:26px;height:26px;color:#222}
+.meta{padding:0 12px 10px;font-size:12px;opacity:.8;word-break:break-word}
+.bd{padding:0 12px 12px;border-top:1px dashed #0003}
+.bd label{display:block;margin:10px 0 3px;font-size:12px;opacity:.75}
+.bd input[type=text],.bd input[type=password],.bd select,.bd textarea{width:100%;background:#fff9;border:1px solid #0003;border-radius:6px;padding:5px 8px;color:#222}
+.bd textarea{resize:vertical;min-height:70px}
+.bd .code{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;min-height:150px}
+.bd .chk{display:flex;align-items:center;gap:6px;margin:3px 0}
+.btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.btns button{border:1px solid #0004;background:#fff8;border-radius:999px;padding:3px 12px;color:#222}
+.btns .pri{background:#222;color:#fff}
+.btns .danger{color:#a3271f}
+.out{margin-top:8px;padding:6px 8px;background:#fff9;border-radius:6px;white-space:pre-wrap;word-break:break-word;font-size:13px;max-height:180px;overflow:auto}
+.log{font:11px/1.4 ui-monospace,Menlo,Consolas,monospace;opacity:.75;margin-top:8px;white-space:pre-wrap;word-break:break-word}
+</style>
+</head>
+<body>
+<header>
+  <b>Quark · Painel</b>
+  <span class="chip"><i class="dot s-active"></i>Active <span id="c-active">0</span></span>
+  <span class="chip"><i class="dot s-thinking"></i>Thinking <span id="c-thinking">0</span></span>
+  <span class="chip"><i class="dot s-responding"></i>Responding <span id="c-responding">0</span></span>
+  <span class="chip"><i class="dot s-offline"></i>Offline <span id="c-offline">0</span></span>
+  <span class="sp"></span><span id="err" role="status"></span>
+  <button class="add" id="addA">+ Agente</button>
+  <button class="add" id="addD">+ Bot Discord</button>
+  <button class="add" id="addM">+ Módulo</button>
+</header>
+<div id="board"></div>
+<script>
+const TOKEN="__TOKEN__",$=s=>document.querySelector(s);
+const api=(p,b)=>fetch("/api/"+p,{method:b?"POST":"GET",headers:{"X-Token":TOKEN,"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined})
+  .then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j});
+const h=(t,p={},...c)=>{const e=document.createElement(t),late={};
+  for(const[k,v]of Object.entries(p)){if(k==="value"||k==="checked")late[k]=v;else if(k==="class")e.className=v;else if(k.startsWith("on"))e[k]=v;else e.setAttribute(k,v)}
+  c.flat().forEach(x=>e.append(x));Object.assign(e,late);return e};
+let SNAP={cards:[],providers:[],builtin:[],modules:[]},els=new Map(),open=new Set(),z=1;
+const STX={active:"Active",thinking:"Thinking",responding:"Responding",offline:"Offline"};
+const TEMPLATE=n=>`SCHEMA = {
+    "name": "${n}",
+    "description": "O que a ferramenta faz",
+    "parameters": {"type": "object", "properties": {"texto": {"type": "string"}}, "required": ["texto"]},
+}
+
+
+def run(args):
+    return args.get("texto", "")[::-1]
+`;
+const note=m=>{$("#err").textContent=m||""};
+const act=(p,b)=>api(p,b).then(r=>{note();refresh();return r}).catch(e=>{note(e.message);throw e});
+
+async function refresh(){try{SNAP=await api("panel");sync();note()}catch(e){note(e.message)}}
+function sync(){
+  const seen=new Set();
+  SNAP.cards.forEach((c,i)=>{seen.add(c.id);let n=els.get(c.id);
+    if(!n){n=mk(c,i);els.set(c.id,n);$("#board").append(n)}
+    upd(n,c)});
+  for(const[id,n]of els)if(!seen.has(id)){n.remove();els.delete(id);open.delete(id)}
+  const k={active:0,thinking:0,responding:0,offline:0};SNAP.cards.forEach(c=>k[c.status]++);
+  for(const s in k)$("#c-"+s).textContent=k[s]}
+
+function mk(c,i){
+  const n=h("div",{class:"note k-"+c.kind}),p=c.pos||{x:24+(i%4)*272,y:24+Math.floor(i/4)*190};
+  n.style.left=p.x+"px";n.style.top=p.y+"px";n.style.transform=`rotate(${i%2?1:-1}deg)`;
+  const dot=h("i",{class:"dot"}),t=h("span",{class:"t"}),st=h("span",{class:"st"}),
+    tg=h("button",{title:"Expandir/recolher","aria-label":"Expandir ou recolher","aria-expanded":"false"},"▸"),
+    hd=h("div",{class:"hd"},dot,t,st,tg),meta=h("div",{class:"meta"}),bd=h("div",{class:"bd",hidden:""});
+  bd.hidden=true;n.append(hd,meta,bd);n._=({dot,t,st,meta,bd,tg,c});
+  tg.onclick=()=>toggle(n,c.id);if(open.has(c.id))toggle(n,c.id,true);
+  drag(n,hd,c.id);return n}
+function toggle(n,id,force){const o=force||!open.has(id);o?open.add(id):open.delete(id);
+  n.classList.toggle("open",o);n._.tg.textContent=o?"▾":"▸";n._.tg.setAttribute("aria-expanded",o);
+  n._.bd.hidden=!o;n._.bd.replaceChildren();if(o){n.style.zIndex=++z;n.style.transform="none";n._.bd.append(body(n._.c))}}
+function upd(n,c){n._.c=c;const u=n._;
+  u.t.textContent=c.name;u.dot.className="dot s-"+c.status;u.st.textContent=STX[c.status];
+  u.meta.textContent=c.kind==="module"
+    ?(c.description||"(SCHEMA inválido)")+" · "+(!c.valid?"inválido":c.changed?"alterado, reaprovar":c.approved?"aprovado":"rascunho")
+    :(c.kind==="discord"?"Discord · ":"")+c.provider+" · "+c.model+(c.resolvedModel?" · API: "+c.resolvedModel:"")+(c.detail?" · "+c.detail:"")}
+function drag(n,hd,id){hd.onpointerdown=e=>{if(e.target.closest("button"))return;
+  const r=n.getBoundingClientRect(),bd=$("#board"),b=bd.getBoundingClientRect(),dx=e.clientX-r.left,dy=e.clientY-r.top;
+  hd.setPointerCapture(e.pointerId);n.style.zIndex=++z;n.classList.add("drag");
+  hd.onpointermove=ev=>{n.style.left=Math.max(0,ev.clientX-dx-b.left+bd.scrollLeft)+"px";n.style.top=Math.max(0,ev.clientY-dy-b.top+bd.scrollTop)+"px"};
+  hd.onpointerup=()=>{hd.onpointermove=hd.onpointerup=null;n.classList.remove("drag");
+    api("agents/pos",{id,x:parseInt(n.style.left),y:parseInt(n.style.top)}).catch(e=>note(e.message))}}}
+
+function body(c){return c.kind==="module"?modBody(c):agentBody(c)}
+function agentBody(c){
+  const f={},btn=(t,fn,cls)=>h("button",{class:cls||"",onclick:fn},t);
+  f.name=h("input",{type:"text",value:c.name});
+  f.provider=h("select",{value:c.provider},SNAP.providers.map(p=>h("option",{value:p.id},p.nome)));
+  f.model=h("input",{type:"text",value:c.modelSet,placeholder:c.model});
+  f.prompt=h("textarea",{value:c.prompt,placeholder:"System prompt (vazio = padrão)"});
+  f.autostart=h("input",{type:"checkbox",checked:c.autostart});
+  const tools=[...SNAP.builtin,...SNAP.modules].map(n=>{const i=h("input",{type:"checkbox",checked:c.tools.includes(n)});i.dataset.n=n;return h("label",{class:"chk"},i,n)});
+  const kids=[h("label",{},"Nome"),f.name,h("label",{},"Provedor"),f.provider,h("label",{},"Modelo"),f.model];
+  if(c.kind==="discord"){
+    f.token=h("input",{type:"password",autocomplete:"off",placeholder:c.token?"definido ("+c.token+"); deixe vazio para manter":"token do bot"});
+    f.reply=h("select",{value:c.reply},h("option",{value:"mention"},"Só quando mencionado (DMs sempre)"),h("option",{value:"all"},"Todas as mensagens dos canais"));
+    kids.push(h("label",{},"Token do bot"),f.token,h("label",{},"Responder"),f.reply)}
+  kids.push(h("label",{},"System prompt"),f.prompt,h("label",{},"Ferramentas (terminal/código ficam de fora de propósito)"),...tools,
+    h("label",{class:"chk"},f.autostart,"Iniciar com o painel"));
+  const out=h("div",{class:"out",hidden:""}),inp=h("input",{type:"text",placeholder:"Testar: escreva uma mensagem"});out.hidden=true;
+  const say=async()=>{const t=inp.value.trim();if(!t)return;inp.value="";out.hidden=false;out.textContent="…";
+    try{out.textContent=(await api("agents/say",{id:c.id,text:t})).reply}catch(e){out.textContent="⚠ "+e.message}refresh()};
+  inp.onkeydown=e=>{if(e.key==="Enter")say()};
+  const running=c.status!=="offline"||c.detail==="conectando…";
+  return h("div",{},...kids,
+    h("div",{class:"btns"},
+      btn("Salvar",async e=>{const d={id:c.id,name:f.name.value,provider:f.provider.value,model:f.model.value,prompt:f.prompt.value,autostart:f.autostart.checked,
+        tools:[...e.target.closest(".bd").querySelectorAll("[data-n]")].filter(i=>i.checked).map(i=>i.dataset.n)};
+        if(f.reply)d.reply=f.reply.value;if(f.token&&f.token.value){d.token=f.token.value;f.token.value=""}
+        try{await act("agents/save",d)}catch{}},"pri"),
+      btn(running?"Parar":"Iniciar",()=>act("agents/"+(running?"stop":"start"),{id:c.id}).catch(()=>{})),
+      btn("Limpar contexto",()=>act("agents/reset",{id:c.id}).catch(()=>{})),
+      btn("Apagar",()=>confirm("Apagar "+c.name+"?")&&act("agents/delete",{id:c.id}).catch(()=>{}),"danger")),
+    h("label",{},`Sessões: ${c.sessions} · memórias: ${c.memories}`),inp,out,
+    h("div",{class:"log"},c.log.join("\n")))}
+function modBody(c){
+  const name=c.id.slice(4),code=h("textarea",{class:"code",spellcheck:"false"}),args=h("input",{type:"text",value:"{}"}),out=h("div",{class:"out"});out.hidden=true;
+  api("modules/get",{name}).then(r=>code.value=r.code).catch(e=>note(e.message));
+  const btn=(t,fn,cls)=>h("button",{class:cls||"",onclick:fn},t);
+  const save=async()=>{const r=await api("modules/save",{name,code:code.value});await refresh();return r};
+  return h("div",{},h("label",{},"Código (salvar volta o módulo a rascunho)"),code,
+    h("label",{},"Argumentos do teste (JSON)"),args,
+    h("div",{class:"btns"},
+      btn("Salvar",()=>save().catch(e=>note(e.message)),"pri"),
+      btn("Testar",async()=>{out.hidden=false;out.textContent="…";try{await save();const r=await api("modules/test",{name,args:JSON.parse(args.value||"{}")});out.textContent=(r.ok?"✓ ":"✗ ")+r.out}catch(e){out.textContent="⚠ "+e.message}}),
+      c.approved?btn(c.enabled?"Desativar":"Ativar",()=>act("modules/toggle",{name,enabled:!c.enabled}).catch(()=>{}))
+                :btn("Aprovar e ativar",()=>act("modules/approve",{name}).catch(()=>{}),"pri"),
+      btn("Apagar",()=>confirm("Apagar "+name+"?")&&act("modules/delete",{name}).catch(()=>{}),"danger")),out)}
+
+const create=async kind=>{try{const r=await api("agents/save",{kind});open.add(r.id);await refresh()}catch(e){note(e.message)}};
+$("#addA").onclick=()=>create("agent");$("#addD").onclick=()=>create("discord");
+$("#addM").onclick=async()=>{const n=(prompt("Nome do módulo (a-z, 0-9, _):")||"").trim();if(!n)return;
+  try{await api("modules/save",{name:n,code:TEMPLATE(n)});open.add("mod:"+n);await refresh()}catch(e){note(e.message)}};
+refresh();setInterval(refresh,1500);
+</script>
+</body>
+</html>

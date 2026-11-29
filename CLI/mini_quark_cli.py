@@ -698,6 +698,7 @@ def call_api(messages, stream_out=True):
 
     tool_calls = {}
     st = {"content": "", "printed": False, "t_open": False, "t0": 0.0, "t_text": ""}
+    response_info = {"id": None, "model": None}
     splitter = _ThinkSplitter()
 
     def think_chunk(t):
@@ -749,6 +750,10 @@ def call_api(messages, stream_out=True):
                 j = json.loads(payload)
             except ValueError:
                 continue
+            if j.get("id"):
+                response_info["id"] = j["id"]
+            if j.get("model"):
+                response_info["model"] = j["model"]
             if j.get("error"):
                 raise RuntimeError(j["error"].get("message", "erro no stream"))
             ch = (j.get("choices") or [{}])[0]
@@ -778,6 +783,9 @@ def call_api(messages, stream_out=True):
     msg = {"role": "assistant", "content": content or None}
     if tool_calls:
         msg["tool_calls"] = [tool_calls[k] for k in sorted(tool_calls)]
+    print(dim(
+        f"\n[API] Requested: {cfg('model')} | "
+        f"Resolved: {response_info['model'] or 'not reported'}"))
     return msg
 
 
